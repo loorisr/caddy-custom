@@ -1,0 +1,114 @@
+name: Build & push Caddy custom
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # tous les lundis à 04:17 UTC
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Forcer le build même si rien n'a changé
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Résoudre les versions de Caddy et des plugins
+        id: versions
+        run: |
+          set -euo pipefail
+
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          latest() { curl -fsSL "https://proxy.golang.org/$1/@latest" | jq -r .Version; }
+
+          ovh=$(latest github.com/caddy-dns/ovh)
+          ipinfo=$(latest github.com/oltdaniel/caddy-ipinfo-free)
+          sablier=$(latest github.com/sablierapp/sablier-caddy-plugin)
+
+          # Les digests des images officielles changent à chaque release de Caddy
+          # (et aussi à chaque mise à jour de sécurité de l'image de base).
+          caddy_digest=$(docker buildx imagetools inspect caddy:2 --format '{{json .Manifest}}' | jq -r .digest)
+          builder_digest=$(docker buildx imagetools inspect caddy:2-builder --format '{{json .Manifest}}' | jq -r .digest)
+          caddy_version=$(docker run --rm caddy:2 caddy version | awk '{print $1}')
+
+          # Empreinte = versions + contenu du Dockerfile
+          fingerprint=$(printf '%s\n' "$caddy_digest" "$builder_digest" "$ovh" "$ipinfo" "$sablier" "$(sha256sum Dockerfile)" \
+            | sha256sum | cut -c1-12)
+
+          {
+            echo "image=$image"
+            echo "caddy_version=$caddy_version"
+            echo "ovh=$ovh"
+            echo "ipinfo=$ipinfo"
+            echo "sablier=$sablier"
+            echo "fingerprint=$fingerprint"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "| Composant | Version |"
+            echo "|---|---|"
+            echo "| caddy | $caddy_version (\`$caddy_digest\`) |"
+            echo "| caddy-dns/ovh | $ovh |"
+            echo "| caddy-ipinfo-free | $ipinfo |"
+            echo "| sablier-caddy-plugin | $sablier |"
+            echo "| empreinte | \`$fingerprint\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vérifier si cette combinaison est déjà publiée
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif docker buildx imagetools inspect "${{ steps.versions.outputs.image }}:build-${{ steps.versions.outputs.fingerprint }}" >/dev/null 2>&1; then
+            echo "Rien n'a changé, image déjà publiée." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & push
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            OVH_VERSION=${{ steps.versions.outputs.ovh }}
+            IPINFO_VERSION=${{ steps.versions.outputs.ipinfo }}
+            SABLIER_VERSION=${{ steps.versions.outputs.sablier }}
+          tags: |
+            ${{ steps.versions.outputs.image }}:latest
+            ${{ steps.versions.outputs.image }}:${{ steps.versions.outputs.caddy_version }}
+            ${{ steps.versions.outputs.image }}:build-${{ steps.versions.outputs.fingerprint }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=Caddy ${{ steps.versions.outputs.caddy_version }} + caddy-dns/ovh, caddy-ipinfo-free, sablier
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
